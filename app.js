@@ -1,11 +1,13 @@
 // Gita and Bible, Side by Side — rendering logic.
 //
 // Views:
-// - Intro (home route "#/") — welcome hero with the invitation copy,
-//   suggested questions, and a grid linking to all subjects.
-// - Subject ("#/subject/<id>") — one thematic comparison, unchanged behavior.
-// - Search overlay — typed queries render ranked results from search.js;
-//   clearing the box restores whichever view was active before.
+// - Intro (home route "#/") — welcome hero, suggested questions, subject grid.
+// - Subject ("#/subject/<id>") — one thematic comparison.
+// - Search overlay — LLM-ranked or keyword-ranked results; clears back to prev view.
+//
+// LLM search: if window.LLM_SEARCH is present and a key is stored, queries are
+// sent to Gemini Flash Lite to identify intent; results are rendered from data.js.
+// A key-entry modal is shown on first use. Falls back to keyword engine silently.
 (function () {
   "use strict";
 
@@ -15,6 +17,7 @@
   var BIBLE = DATA.BIBLE;
   var THEMES = DATA.THEMES;
   var SEARCH = window.SEARCH_API || null;
+  var LLM = window.LLM_SEARCH || null;
 
   var navEl = document.getElementById("theme-nav");
   var mainEl = document.getElementById("main");
@@ -23,6 +26,9 @@
 
   var selectedId = THEMES[0].id;
   var view = "intro"; // "intro" | "subject"
+  var searchDebounce = null;
+
+  // ---- dom helpers --------------------------------------------------------
 
   function el(tag, className, text) {
     var node = document.createElement(tag);
@@ -41,6 +47,117 @@
     return a;
   }
 
+  // ---- API key modal ------------------------------------------------------
+
+  function showKeyModal(onSave) {
+    // Remove any existing modal first.
+    var old = document.getElementById("key-modal-overlay");
+    if (old) old.parentNode.removeChild(old);
+
+    var overlay = el("div", "modal-overlay");
+    overlay.id = "key-modal-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "modal-title");
+
+    var box = el("div", "modal-box");
+
+    var spark = el("div", "modal-spark", "✦");
+    box.appendChild(spark);
+
+    var title = el("h2", "modal-title", "Enable AI-powered search");
+    title.id = "modal-title";
+    box.appendChild(title);
+
+    box.appendChild(el("p", "modal-body",
+      "Enter a free Google Gemini API key to unlock natural-language understanding. " +
+      "Your key is stored only in this browser and is sent directly to Google — " +
+      "never to any other server."));
+
+    var howto = el("p", "modal-howto");
+    howto.appendChild(document.createTextNode("Get a free key at "));
+    var aistudio = document.createElement("a");
+    aistudio.href = "https://aistudio.google.com/app/apikey";
+    aistudio.target = "_blank";
+    aistudio.rel = "noopener";
+    aistudio.textContent = "aistudio.google.com";
+    howto.appendChild(aistudio);
+    howto.appendChild(document.createTextNode(" — no credit card required."));
+    box.appendChild(howto);
+
+    var inputRow = el("div", "modal-input-row");
+    var input = el("input", "modal-key-input");
+    input.type = "password";
+    input.placeholder = "AIza…";
+    input.setAttribute("autocomplete", "off");
+    input.setAttribute("spellcheck", "false");
+    inputRow.appendChild(input);
+    box.appendChild(inputRow);
+
+    var status = el("p", "modal-status");
+    box.appendChild(status);
+
+    var btnRow = el("div", "modal-btn-row");
+
+    var saveBtn = el("button", "modal-btn modal-btn-primary", "Save and search");
+    saveBtn.type = "button";
+    saveBtn.addEventListener("click", function () {
+      var k = input.value.trim();
+      if (!k) { status.textContent = "Please paste your API key above."; return; }
+      status.textContent = "Checking key…";
+      saveBtn.disabled = true;
+      LLM.validateKey(k, function (ok) {
+        if (ok) {
+          LLM.saveKey(k);
+          closeModal();
+          if (onSave) onSave();
+        } else {
+          status.textContent = "That key didn't work. Check it and try again.";
+          saveBtn.disabled = false;
+        }
+      });
+    });
+
+    var skipBtn = el("button", "modal-btn modal-btn-skip", "Skip — use keyword search");
+    skipBtn.type = "button";
+    skipBtn.addEventListener("click", function () {
+      closeModal();
+      // Run keyword search on the current query.
+      var q = searchEl.value;
+      if (q.trim().length >= 2) runKeywordSearch(q);
+    });
+
+    btnRow.appendChild(saveBtn);
+    btnRow.appendChild(skipBtn);
+    box.appendChild(btnRow);
+
+    // Allow dismissal by clicking outside.
+    overlay.addEventListener("click", function (e) {
+      if (e.target === overlay) { closeModal(); }
+    });
+    // Esc key.
+    document.addEventListener("keydown", escHandler);
+
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    requestAnimationFrame(function () { overlay.classList.add("modal-visible"); });
+    input.focus();
+  }
+
+  function escHandler(e) {
+    if (e.key === "Escape") closeModal();
+  }
+
+  function closeModal() {
+    document.removeEventListener("keydown", escHandler);
+    var overlay = document.getElementById("key-modal-overlay");
+    if (!overlay) return;
+    overlay.classList.remove("modal-visible");
+    overlay.addEventListener("transitionend", function () {
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    }, { once: true });
+  }
+
   // ---- cards -------------------------------------------------------------
 
   function gitaCard(key, hit) {
@@ -50,8 +167,7 @@
     card.appendChild(el("h3", "card-ref", v.ref));
     card.appendChild(el("p", "sanskrit", v.sanskrit));
     var block = el("blockquote");
-    var label = el("div", "quote-label", "Translation (Heritage IITK)");
-    block.appendChild(label);
+    block.appendChild(el("div", "quote-label", "Translation (Heritage IITK)"));
     block.appendChild(el("p", "quote-text", v.translation));
     card.appendChild(block);
     var links = el("div", "card-links");
@@ -89,9 +205,8 @@
 
   function themeSection(theme, index, hits) {
     var hitSet = hits || null;
-    function isHit(side, key) {
-      return !!hitSet && hitSet[side + ":" + key] === 1;
-    }
+    function isHit(side, key) { return !!hitSet && hitSet[side + ":" + key] === 1; }
+
     var section = document.createElement("section");
     section.className = "theme";
     section.id = "theme-" + theme.id;
@@ -99,36 +214,31 @@
     var head = el("header", "theme-head");
     head.appendChild(el("h2", null, (index + 1) + ". " + theme.title));
     head.appendChild(el("p", "theme-question", theme.question));
-    var gCount = theme.gita.length;
-    var bCount = theme.bible.length;
+    var gCount = theme.gita.length, bCount = theme.bible.length;
     head.appendChild(el("p", "theme-count",
       gCount + " Gita verse" + (gCount === 1 ? "" : "s") + " beside " +
       bCount + " Bible passage" + (bCount === 1 ? "" : "s")));
     section.appendChild(head);
 
     var grid = el("div", "compare-grid");
-    var gCards = theme.gita.map(function (k) { return gitaCard(k, isHit("gita", k)); });
-    var bCards = theme.bible.map(function (k) { return bibleCard(k, isHit("bible", k)); });
-    grid.appendChild(column("col-head-gita", "Bhagavad Gita - Heritage IIT Kanpur",
-      "card-stack", gCards));
-    grid.appendChild(column("col-head-bible", "Bible - World English Bible",
-      "card-stack", bCards));
+    grid.appendChild(column("col-head-gita", "Bhagavad Gita - Heritage IIT Kanpur", "card-stack",
+      theme.gita.map(function (k) { return gitaCard(k, isHit("gita", k)); })));
+    grid.appendChild(column("col-head-bible", "Bible - World English Bible", "card-stack",
+      theme.bible.map(function (k) { return bibleCard(k, isHit("bible", k)); })));
     section.appendChild(grid);
 
     var notes = el("div", "notes");
-    var notesLabel = el("p", "notes-label",
-      "Editorial notes — interpretation, kept separate from the quotations above");
-    notes.appendChild(notesLabel);
-    var sharedNote = el("div", "note");
-    sharedNote.appendChild(el("h3", null, "Shared ground"));
-    sharedNote.appendChild(el("p", null, theme.shared));
-    var differNote = el("div", "note");
-    differNote.appendChild(el("h3", null, "Where they differ"));
-    differNote.appendChild(el("p", null, theme.differ));
-    notes.appendChild(sharedNote);
-    notes.appendChild(differNote);
+    notes.appendChild(el("p", "notes-label",
+      "Editorial notes — interpretation, kept separate from the quotations above"));
+    var sn = el("div", "note");
+    sn.appendChild(el("h3", null, "Shared ground"));
+    sn.appendChild(el("p", null, theme.shared));
+    var dn = el("div", "note");
+    dn.appendChild(el("h3", null, "Where they differ"));
+    dn.appendChild(el("p", null, theme.differ));
+    notes.appendChild(sn);
+    notes.appendChild(dn);
     section.appendChild(notes);
-
     return section;
   }
 
@@ -137,14 +247,12 @@
     var bar = el("div", "pager");
     var prev = el("button", null, idx > 0 ? "Previous subject" : "Back to first subject");
     prev.addEventListener("click", function () {
-      var target = idx > 0 ? idx - 1 : 0;
-      selectTheme(THEMES[target].id);
+      selectTheme(THEMES[idx > 0 ? idx - 1 : 0].id);
     });
     var next = el("button", null,
       idx < THEMES.length - 1 ? "Next subject" : "Back to first subject");
     next.addEventListener("click", function () {
-      var target = idx < THEMES.length - 1 ? idx + 1 : 0;
-      selectTheme(THEMES[target].id);
+      selectTheme(THEMES[idx < THEMES.length - 1 ? idx + 1 : 0].id);
     });
     bar.appendChild(prev);
     bar.appendChild(next);
@@ -157,20 +265,17 @@
     mainEl.appendChild(pager(theme));
   }
 
-  // ---- intro (home) view --------------------------------------------------
+  // ---- intro (home) view -------------------------------------------------
 
   function suggestionChip(query) {
     var chip = el("button", "chip", query);
     chip.type = "button";
-    chip.addEventListener("click", function () {
-      runSearchFrom(query);
-    });
+    chip.addEventListener("click", function () { runSearchFrom(query); });
     return chip;
   }
 
   function renderIntro() {
     mainEl.textContent = "";
-
     var intro = el("section", "intro");
     intro.id = "intro";
 
@@ -180,7 +285,6 @@
     title.id = "intro-title";
     hero.appendChild(title);
     hero.appendChild(el("div", "hero-rule"));
-
     hero.appendChild(el("p", "hero-lede hero-lede-lead", "God is One."));
     hero.appendChild(el("p", "hero-lede",
       "Humanity has expressed its understanding of the Divine through different traditions, languages, scriptures and ways of worship."));
@@ -196,28 +300,55 @@
     attribution.appendChild(link(SOURCES.gita.home, "Heritage IIT Kanpur — Srimad Bhagavad Gita"));
     attribution.appendChild(document.createTextNode(" · Bible quotations: "));
     attribution.appendChild(link(SOURCES.bible.home, "World English Bible (public domain)"));
-    attribution.appendChild(document.createTextNode(
-      " — the same sources behind every quotation on this site."));
+    attribution.appendChild(document.createTextNode(" — the same sources behind every quotation on this site."));
     hero.appendChild(attribution);
 
     var actions = el("div", "hero-actions");
     var begin = el("button", "hero-cta", "Begin exploring the subjects");
     begin.type = "button";
     begin.addEventListener("click", function () {
-      var grid = document.getElementById("subjects");
-      if (grid) grid.scrollIntoView({ behavior: "smooth", block: "start" });
+      var s = document.getElementById("subjects");
+      if (s) s.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     actions.appendChild(begin);
+
+    // AI search enable / disable button.
+    if (LLM) {
+      var aiBtn = el("button",
+        LLM.hasKey() ? "hero-ai-btn hero-ai-btn-on" : "hero-ai-btn",
+        LLM.hasKey() ? "✦ AI search on" : "✦ Enable AI search");
+      aiBtn.type = "button";
+      aiBtn.title = LLM.hasKey()
+        ? "AI search is enabled. Click to remove your key."
+        : "Enable natural-language AI search using your free Gemini key.";
+      aiBtn.addEventListener("click", function () {
+        if (LLM.hasKey()) {
+          if (confirm("Remove your Gemini API key from this browser?")) {
+            LLM.clearKey();
+            aiBtn.textContent = "✦ Enable AI search";
+            aiBtn.className = "hero-ai-btn";
+            aiBtn.title = "Enable natural-language AI search using your free Gemini key.";
+          }
+        } else {
+          showKeyModal(function () {
+            aiBtn.textContent = "✦ AI search on";
+            aiBtn.className = "hero-ai-btn hero-ai-btn-on";
+            aiBtn.title = "AI search is enabled. Click to remove your key.";
+          });
+        }
+      });
+      actions.appendChild(aiBtn);
+    }
     hero.appendChild(actions);
 
     var suggestions = el("div", "hero-suggest");
     suggestions.appendChild(el("p", "chips-label", "Or ask a question — try one of these:"));
     var chips = el("div", "chips");
-    var list = SEARCH ? SEARCH.suggestions : [];
-    list.forEach(function (q) { chips.appendChild(suggestionChip(q)); });
+    (SEARCH ? SEARCH.suggestions : []).forEach(function (q) {
+      chips.appendChild(suggestionChip(q));
+    });
     suggestions.appendChild(chips);
     hero.appendChild(suggestions);
-
     intro.appendChild(hero);
 
     var subjects = el("section", "subjects");
@@ -227,7 +358,6 @@
     subjectsHead.appendChild(el("p", "subjects-sub",
       "Each subject sets verified Gita verses beside Bible passages, followed by editorial notes on shared ground and honest differences."));
     subjects.appendChild(subjectsHead);
-
     var grid = el("div", "subject-grid");
     THEMES.forEach(function (theme, i) {
       var card = el("button", "subject-card");
@@ -237,87 +367,51 @@
       card.appendChild(el("span", "subject-question", theme.question));
       card.appendChild(el("span", "subject-meta",
         theme.gita.length + " Gita verses · " + theme.bible.length + " Bible passages"));
-      card.addEventListener("click", function () {
-        selectTheme(theme.id);
-      });
+      card.addEventListener("click", function () { selectTheme(theme.id); });
       grid.appendChild(card);
     });
     subjects.appendChild(grid);
     intro.appendChild(subjects);
-
     mainEl.appendChild(intro);
   }
 
-  // ---- search ------------------------------------------------------------
+  // ---- search rendering --------------------------------------------------
 
-  function legacyThemeText(theme) {
-    var parts = [theme.title, theme.question, theme.shared, theme.differ];
-    theme.gita.forEach(function (k) {
-      var v = GITA[k];
-      if (v) parts.push(v.ref, v.translation);
-    });
-    theme.bible.forEach(function (k) {
-      var v = BIBLE[k];
-      if (v) parts.push(v.ref, v.text);
-    });
-    return parts.join(" ").toLowerCase();
+  function renderLoading(query) {
+    mainEl.textContent = "";
+    var wrap = el("div", "search-loading");
+    var spinner = el("div", "spinner");
+    spinner.setAttribute("aria-hidden", "true");
+    wrap.appendChild(spinner);
+    wrap.appendChild(el("p", "loading-text",
+      "Understanding your question\u2026"));
+    mainEl.appendChild(wrap);
   }
 
-  function hitsFromRefs(match) {
-    var set = Object.create(null);
-    (match.refs || []).forEach(function () {});
-    if (match.hitKeys) {
-      match.hitKeys.forEach(function (k) { set[k] = 1; });
-    }
-    return set;
-  }
-
-  function refsText(theme, match) {
+  function refsText(theme, refsSet) {
     var out = [];
     theme.gita.forEach(function (k) {
-      var v = GITA[k];
-      if (v && match.refsSet[v.ref]) out.push(v.ref);
+      var v = GITA[k]; if (v && refsSet[v.ref]) out.push(v.ref);
     });
     theme.bible.forEach(function (k) {
-      var v = BIBLE[k];
-      if (v && match.refsSet[v.ref]) out.push(v.ref);
+      var v = BIBLE[k]; if (v && refsSet[v.ref]) out.push(v.ref);
     });
     return out;
   }
 
-  function renderSearch(query) {
+  function renderResult(result, query) {
     mainEl.textContent = "";
-
-    var result;
-    if (SEARCH) {
-      result = SEARCH.search(query);
-    } else {
-      // Defensive fallback: legacy substring matching if search.js failed.
-      var q = String(query || "").trim().toLowerCase();
-      result = {
-        kind: "themes",
-        concepts: [],
-        matches: THEMES.filter(function (t) {
-          return legacyThemeText(t).indexOf(q) !== -1;
-        }).map(function (t) {
-          return { id: t.id, score: 1, label: "Match", refs: [] };
-        })
-      };
-    }
-
-    var meta = el("div", "results-meta");
-    meta.setAttribute("role", "status");
-    meta.setAttribute("aria-live", "polite");
 
     if (result.kind === "none") {
       var none = el("div", "no-results");
       none.appendChild(el("h2", null, "No match for that question yet"));
       none.appendChild(el("p", null,
-        'Nothing in the current subjects or their verses answers "' + query.trim() +
-        '". Try one of the questions below, or browse the subjects directly.'));
+        "\u201c" + query.trim() + "\u201d didn\u2019t match any of the 13 subjects. " +
+        "Try one of the questions below, or browse the subjects directly."));
       var chips = el("div", "chips");
-      var list = SEARCH ? SEARCH.suggestions : [];
-      list.slice(0, 5).forEach(function (q2) { chips.appendChild(suggestionChip(q2)); });
+      (SEARCH ? SEARCH.suggestions : []).slice(0, 5).forEach(function (q2) {
+        chips.appendChild(suggestionChip(q2));
+      });
       none.appendChild(chips);
       var browse = el("button", "hero-cta", "Browse all subjects");
       browse.type = "button";
@@ -330,25 +424,38 @@
       return;
     }
 
+    // Meta bar.
+    var meta = el("div", "results-meta");
+    meta.setAttribute("role", "status");
+    meta.setAttribute("aria-live", "polite");
+
     if (result.kind === "reference") {
       meta.appendChild(el("p", "results-line",
-        "Scripture reference found: " + result.reference.label +
-        ". Showing the subject that quotes it."));
+        "Scripture reference: " + result.reference.label + ". Showing the subject that quotes it."));
     } else {
       var line = el("p", "results-line",
         "Showing " + result.matches.length + " subject" +
-        (result.matches.length === 1 ? "" : "s") +
-        " for your question, ranked by relevance.");
+        (result.matches.length === 1 ? "" : "s") + " for your question, ranked by relevance.");
       meta.appendChild(line);
+
       if (result.concepts && result.concepts.length) {
         var wrap = el("p", "concept-wrap");
         wrap.appendChild(document.createTextNode("Understood as being about "));
         result.concepts.slice(0, 4).forEach(function (c, i) {
-          if (i > 0) wrap.appendChild(document.createTextNode(" · "));
+          if (i > 0) wrap.appendChild(document.createTextNode(" \u00b7 "));
           wrap.appendChild(el("span", "concept-chip", c.label));
         });
         meta.appendChild(wrap);
       }
+
+      // Source badge.
+      var badge = el("span",
+        result.source === "llm" ? "search-source-badge search-source-llm" : "search-source-badge",
+        result.source === "llm" ? "✦ AI" : "Keyword");
+      badge.title = result.source === "llm"
+        ? "Results ranked by Gemini AI"
+        : "Results ranked by keyword engine";
+      meta.appendChild(badge);
     }
     mainEl.appendChild(meta);
 
@@ -359,42 +466,73 @@
       var theme = themeById[match.id];
       if (!theme) return;
 
-      // Build per-verse hit flags so matched cards stand out.
       var refsSet = Object.create(null);
       (match.refs || []).forEach(function (r) { refsSet[r] = 1; });
-      match.refsSet = refsSet;
       var hits = Object.create(null);
       theme.gita.forEach(function (k) {
-        var v = GITA[k];
-        if (v && refsSet[v.ref]) hits["gita:" + k] = 1;
+        var v = GITA[k]; if (v && refsSet[v.ref]) hits["gita:" + k] = 1;
       });
       theme.bible.forEach(function (k) {
-        var v = BIBLE[k];
-        if (v && refsSet[v.ref]) hits["bible:" + k] = 1;
+        var v = BIBLE[k]; if (v && refsSet[v.ref]) hits["bible:" + k] = 1;
       });
 
       var wrap = el("article", "search-result");
       var metaLine = el("div", "result-meta");
       metaLine.appendChild(el("span", "result-label", match.label));
-      var matchedRefs = refsText(theme, match);
-      if (matchedRefs.length) {
-        metaLine.appendChild(el("span", "matched-refs",
-          "Matched scripture: " + matchedRefs.join(" · ")));
-      } else {
-        metaLine.appendChild(el("span", "matched-refs",
-          "Matched on subject title, question or editorial notes."));
-      }
+      var matched = refsText(theme, refsSet);
+      metaLine.appendChild(el("span", "matched-refs",
+        matched.length
+          ? "Matched scripture: " + matched.join(" \u00b7 ")
+          : "Matched on subject title, question or editorial notes."));
       wrap.appendChild(metaLine);
       wrap.appendChild(themeSection(theme, THEMES.indexOf(theme), hits));
       mainEl.appendChild(wrap);
     });
   }
 
+  // ---- search dispatch ----------------------------------------------------
+
+  function runKeywordSearch(query) {
+    var r = SEARCH ? SEARCH.search(query) : { kind: "none", matches: [], concepts: [] };
+    r.source = "keyword";
+    renderResult(r, query);
+  }
+
   function runSearchFrom(query) {
     searchEl.value = query;
-    renderSearch(query);
-    if (mainEl.scrollIntoView) {
-      mainEl.scrollIntoView({ behavior: "smooth", block: "start" });
+    dispatchSearch(query);
+    if (mainEl.scrollIntoView) mainEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  function dispatchSearch(query) {
+    if (!query || query.trim().length < 2) { restoreView(); return; }
+
+    // Reference check: always synchronous, no spinner needed.
+    if (SEARCH && SEARCH.parseReference(query)) {
+      runKeywordSearch(query);
+      return;
+    }
+
+    if (LLM) {
+      // If no key stored, show modal on the first natural-language query.
+      if (!LLM.hasKey()) {
+        showKeyModal(function () {
+          // After saving key, rerun the same query with LLM.
+          dispatchSearch(query);
+        });
+        // While modal is open, render keyword results in the background.
+        runKeywordSearch(query);
+        return;
+      }
+      renderLoading(query);
+      LLM.search(query, function (result) {
+        // Only render if the search box still has this query.
+        if (searchEl.value.trim() === query.trim()) {
+          renderResult(result, query);
+        }
+      });
+    } else {
+      runKeywordSearch(query);
     }
   }
 
@@ -402,28 +540,24 @@
 
   function renderNav(activeId) {
     navEl.textContent = "";
-    navEl.appendChild(el("div", "nav-title",
-      THEMES.length + " shared subjects"));
+    navEl.appendChild(el("div", "nav-title", THEMES.length + " shared subjects"));
+
     var home = el("button", view === "intro" ? "nav-home active" : "nav-home");
     home.type = "button";
     home.appendChild(el("span", "nav-num", "\u2022"));
     home.appendChild(document.createTextNode("Introduction"));
     home.appendChild(el("span", "nav-question", "One Divine, many paths"));
-    home.addEventListener("click", function () {
-      searchEl.value = "";
-      showIntro();
-    });
+    home.addEventListener("click", function () { searchEl.value = ""; showIntro(); });
     navEl.appendChild(home);
+
     THEMES.forEach(function (theme, i) {
       var btn = el("button", theme.id === activeId && view === "subject" ? "active" : null);
       btn.type = "button";
-      var num = el("span", "nav-num", String(i + 1).padStart(2, "0"));
-      btn.appendChild(num);
+      btn.appendChild(el("span", "nav-num", String(i + 1).padStart(2, "0")));
       btn.appendChild(document.createTextNode(theme.title));
       btn.appendChild(el("span", "nav-question", theme.question));
       btn.addEventListener("click", function () {
-        searchEl.value = "";
-        selectTheme(theme.id);
+        searchEl.value = ""; selectTheme(theme.id);
       });
       navEl.appendChild(btn);
     });
@@ -441,7 +575,7 @@
 
   function selectTheme(id, skipScroll) {
     var theme = null;
-    for (var i = 0; i < THEMES.length; i += 1) {
+    for (var i = 0; i < THEMES.length; i++) {
       if (THEMES[i].id === id) { theme = THEMES[i]; break; }
     }
     if (!theme) theme = THEMES[0];
@@ -456,21 +590,20 @@
   }
 
   function restoreView() {
-    if (view === "intro") {
-      showIntro(true);
-    } else {
-      selectTheme(selectedId, true);
-    }
+    view === "intro" ? showIntro(true) : selectTheme(selectedId, true);
   }
 
+  // ---- search box event --------------------------------------------------
+
   searchEl.addEventListener("input", function () {
+    clearTimeout(searchDebounce);
     var q = searchEl.value;
-    if (q.trim().length >= 2) {
-      renderNav(view === "subject" ? selectedId : null);
-      renderSearch(q);
-    } else {
-      restoreView();
-    }
+    if (q.trim().length < 2) { restoreView(); return; }
+    renderNav(view === "subject" ? selectedId : null);
+    // Debounce 400ms for LLM calls; immediate for keywords/refs.
+    var isRef = SEARCH && SEARCH.parseReference(q);
+    var delay = (LLM && LLM.hasKey() && !isRef) ? 400 : 0;
+    searchDebounce = setTimeout(function () { dispatchSearch(q); }, delay);
   });
 
   window.addEventListener("hashchange", function () {
@@ -486,38 +619,37 @@
   // ---- footer ------------------------------------------------------------
 
   footEl.textContent = "";
-  var h = el("h3", null, "About the sources");
-  footEl.appendChild(h);
+  footEl.appendChild(el("h3", null, "About the sources"));
   var p1 = el("p");
-  p1.appendChild(document.createTextNode(
-    "Gita verses and translations are quoted from the Srimad Bhagavad Gita section of "));
+  p1.appendChild(document.createTextNode("Gita verses and translations are quoted from the Srimad Bhagavad Gita section of "));
   p1.appendChild(link(SOURCES.gita.home, "Heritage IIT Kanpur"));
-  p1.appendChild(document.createTextNode(
-    ", where every card above links to its exact verse page (for example "));
+  p1.appendChild(document.createTextNode(", where every card above links to its exact verse page (for example "));
   p1.appendChild(link("https://heritage.iitk.ac.in/SBG/2.47", "SBG 2.47"));
-  p1.appendChild(document.createTextNode(
-    "). Sanskrit wording and translation follow that site, reproduced verbatim."));
+  p1.appendChild(document.createTextNode("). Sanskrit wording and translation follow that site, reproduced verbatim."));
   footEl.appendChild(p1);
   var p2 = el("p");
-  p2.appendChild(document.createTextNode(
-    "Bible quotations are from the "));
+  p2.appendChild(document.createTextNode("Bible quotations are from the "));
   p2.appendChild(link(SOURCES.bible.home, "World English Bible"));
-  p2.appendChild(document.createTextNode(
-    ", a public-domain modern English translation; every quotation is free to copy. The .bible domain hosts the project's official site, and its reading and text-download pages are served by the WEB project's eBible.org host, which that site links to directly. Because the domain publishes no per-verse pages, each Bible card links to the official site plus its read-online and text-file locations."));
+  p2.appendChild(document.createTextNode(", a public-domain modern English translation. Every quotation is free to copy."));
   footEl.appendChild(p2);
   var p3 = el("p");
-  p3.textContent =
-    "The subject groupings and the shared-ground and difference notes are editorial summaries written for this comparison; the quotations themselves are the source texts. Neither source endorses this app.";
+  p3.textContent = "The subject groupings and the shared-ground and difference notes are editorial summaries written for this comparison; the quotations themselves are the source texts. Neither source endorses this app.";
   footEl.appendChild(p3);
+  var p4 = el("p", "foot-ai-note");
+  p4.appendChild(document.createTextNode("AI search uses "));
+  var glink = document.createElement("a");
+  glink.href = "https://aistudio.google.com/app/apikey";
+  glink.target = "_blank"; glink.rel = "noopener";
+  glink.textContent = "Google Gemini Flash Lite";
+  p4.appendChild(glink);
+  p4.appendChild(document.createTextNode(" (free tier). Your API key is stored only in this browser and is used solely to classify your search intent. No verse text is generated by the AI."));
+  footEl.appendChild(p4);
 
-  // ---- test hooks (harmless in production) -------------------------------
+  // ---- test hooks --------------------------------------------------------
 
   window.__APP_TEST__ = {
     runSearch: function (q) { runSearchFrom(q); },
-    clearSearch: function () {
-      searchEl.value = "";
-      restoreView();
-    },
+    clearSearch: function () { searchEl.value = ""; restoreView(); },
     goHome: function () { showIntro(true); },
     openSubject: function (id) { selectTheme(id, true); },
     view: function () { return view; }
@@ -526,9 +658,5 @@
   // ---- boot --------------------------------------------------------------
 
   var m = /^#\/subject\/([a-z0-9-]+)/.exec(window.location.hash);
-  if (m) {
-    selectTheme(m[1], true);
-  } else {
-    showIntro(true);
-  }
+  m ? selectTheme(m[1], true) : showIntro(true);
 })();
