@@ -22,11 +22,12 @@
   var STORAGE_KEY = "gb_gemini_key";
 
   // Ordered list of models to try. If one fails with 404/429/503 we fall to the next.
+  // All have a free tier as of January 2027. gemini-2.0-* was shut down June 1 2026.
   var MODELS = [
-    "gemini-1.5-flash",
-    "gemini-1.5-flash-latest",
-    "gemini-2.0-flash-lite",
-    "gemini-2.5-flash-lite"
+    "gemini-3.5-flash-lite",   // cheapest, free tier, current
+    "gemini-3.1-flash-lite",   // free tier, stable until May 2027
+    "gemini-3.8-flash",        // free tier, current
+    "gemini-4-hydrogen"        // free tier, current flagship
   ];
 
   var API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
