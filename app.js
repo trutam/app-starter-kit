@@ -71,7 +71,7 @@
 
     box.appendChild(el("p", "modal-body",
       "Enter a free Google Gemini API key to unlock natural-language understanding. " +
-      "Your key is stored only in this browser and is sent directly to Google — " +
+      "Your key is stored only in this browser and sent directly to Google — " +
       "never to any other server."));
 
     var howto = el("p", "modal-howto");
@@ -80,9 +80,10 @@
     aistudio.href = "https://aistudio.google.com/app/apikey";
     aistudio.target = "_blank";
     aistudio.rel = "noopener";
-    aistudio.textContent = "aistudio.google.com";
+    aistudio.textContent = "aistudio.google.com/app/apikey";
     howto.appendChild(aistudio);
-    howto.appendChild(document.createTextNode(" — no credit card required."));
+    howto.appendChild(document.createTextNode(
+      " — no credit card required. Keys from AI Studio work immediately."));
     box.appendChild(howto);
 
     var inputRow = el("div", "modal-input-row");
@@ -106,13 +107,14 @@
       if (!k) { status.textContent = "Please paste your API key above."; return; }
       status.textContent = "Checking key…";
       saveBtn.disabled = true;
-      LLM.validateKey(k, function (ok) {
+      LLM.validateKey(k, function (ok, errCode) {
         if (ok) {
           LLM.saveKey(k);
           closeModal();
           if (onSave) onSave();
         } else {
-          status.textContent = "That key didn't work. Check it and try again.";
+          var msg = LLM.errorMessage ? LLM.errorMessage(errCode) : "That key didn't work. Check it and try again.";
+          status.textContent = msg;
           saveBtn.disabled = false;
         }
       });
@@ -448,14 +450,22 @@
         meta.appendChild(wrap);
       }
 
-      // Source badge.
-      var badge = el("span",
-        result.source === "llm" ? "search-source-badge search-source-llm" : "search-source-badge",
-        result.source === "llm" ? "✦ AI" : "Keyword");
+      // Source badge — show error inline if LLM fell back to keyword.
+      var badgeClass = result.source === "llm"
+        ? "search-source-badge search-source-llm"
+        : "search-source-badge";
+      var badgeText = result.source === "llm" ? "✦ AI" : "Keyword";
+      var badge = el("span", badgeClass, badgeText);
       badge.title = result.source === "llm"
         ? "Results ranked by Gemini AI"
         : "Results ranked by keyword engine";
       meta.appendChild(badge);
+
+      // Show LLM error inline so the user knows what happened.
+      if (result.llmErrorMessage) {
+        var errNote = el("p", "llm-error-note", "⚠ " + result.llmErrorMessage);
+        meta.appendChild(errNote);
+      }
     }
     mainEl.appendChild(meta);
 
